@@ -12,6 +12,7 @@ import typer
 from browser_use import Browser
 from browser_use.llm import ChatBrowserUse
 from browser_use.llm.base import BaseChatModel
+from dotenv import load_dotenv
 
 from workflow_use.builder.service import BuilderService
 from workflow_use.controller.service import WorkflowController
@@ -24,6 +25,9 @@ from workflow_use.workflow.service import Workflow
 # Placeholder for recorder functionality
 # from src.recorder.service import RecorderService
 
+# Load environment variables from workflows/.env so API keys are available at import time.
+load_dotenv(Path(__file__).resolve().parent / '.env')
+
 app = typer.Typer(
 	name='workflow-cli',
 	help='A CLI tool to create and run workflows.',
@@ -31,18 +35,34 @@ app = typer.Typer(
 	no_args_is_help=True,
 )
 
-# Default LLM instance to None
-llm_instance: BaseChatModel
-try:
-	llm_instance = ChatBrowserUse(model='bu-latest')
-	page_extraction_llm = ChatBrowserUse(model='bu-latest')
-except Exception as e:
-	typer.secho(f'Error initializing LLM: {e}. Would you like to set your BROWSER_USE_API_KEY?', fg=typer.colors.RED)
-	set_browser_use_api_key = input('Set BROWSER_USE_API_KEY? (y/n): ')
-	if set_browser_use_api_key.lower() == 'y':
+
+def _get_default_llm() -> BaseChatModel | None:
+	"""Select the default chat model from available API keys.
+
+	Prefers the Browser-Use cloud model (BROWSER_USE_API_KEY); falls back to
+	OpenAI (OPENAI_API_KEY) so workflows still run when only an OpenAI key is
+	configured. Returns None when neither key is set.
+	"""
+	if os.getenv('BROWSER_USE_API_KEY'):
+		return ChatBrowserUse(model='bu-latest')
+	if os.getenv('OPENAI_API_KEY'):
+		from browser_use.llm import ChatOpenAI
+
+		return ChatOpenAI(model='gpt-4o')
+	return None
+
+
+# Default LLM: prefer Browser-Use cloud, fall back to OpenAI, else prompt for a key.
+llm_instance = _get_default_llm()
+if llm_instance is None:
+	typer.secho(
+		'No LLM API key found (set BROWSER_USE_API_KEY or OPENAI_API_KEY). Would you like to set your BROWSER_USE_API_KEY now?',
+		fg=typer.colors.RED,
+	)
+	if input('Set BROWSER_USE_API_KEY? (y/n): ').lower() == 'y':
 		os.environ['BROWSER_USE_API_KEY'] = input('Enter your BROWSER_USE_API_KEY: ')
-		llm_instance = ChatBrowserUse(model='bu-latest')
-		page_extraction_llm = ChatBrowserUse(model='bu-latest')
+		llm_instance = _get_default_llm()
+page_extraction_llm = llm_instance
 
 builder_service = BuilderService(llm=llm_instance) if llm_instance else None
 # recorder_service = RecorderService() # Placeholder
@@ -1362,16 +1382,16 @@ def run_workflow_no_ai_command(
 			dummy_llm = None
 			extraction_llm = None
 
-			try:
-				from browser_use.llm import ChatBrowserUse
-
-				dummy_llm = ChatBrowserUse(model='bu-latest')
-				if enable_extraction:
-					extraction_llm = ChatBrowserUse(model='bu-latest')
+			dummy_llm = _get_default_llm()
+			if enable_extraction:
+				extraction_llm = _get_default_llm()
+				if extraction_llm is not None:
 					typer.secho('AI extraction enabled - will use LLM for extraction steps only.', fg=typer.colors.BLUE)
-			except Exception as e:
-				if enable_extraction:
-					typer.secho(f'Warning: Could not initialize LLM for extraction: {e}', fg=typer.colors.YELLOW)
+				else:
+					typer.secho(
+						'Warning: No LLM API key found (BROWSER_USE_API_KEY or OPENAI_API_KEY) for extraction.',
+						fg=typer.colors.YELLOW,
+					)
 					typer.secho('Continuing with basic extraction fallback...', fg=typer.colors.YELLOW)
 
 			workflow_obj = Workflow.load_from_file(
@@ -2145,8 +2165,8 @@ def mcp_server_command(
 	typer.echo(typer.style('Starting MCP server...', bold=True))
 	typer.echo()  # Add space
 
-	llm_instance = ChatBrowserUse(model='bu-latest')
-	page_extraction_llm = ChatBrowserUse(model='bu-latest')
+	llm_instance = _get_default_llm()
+	page_extraction_llm = llm_instance
 
 	mcp = get_mcp_server(llm_instance, page_extraction_llm=page_extraction_llm, workflow_dir='./tmp')
 
@@ -2330,9 +2350,9 @@ def generate_workflow_from_task(
 	typer.echo(f'Task: {typer.style(task, fg=typer.colors.YELLOW)}')
 	typer.echo()
 
-	# Initialize LLMs
-	agent_llm = ChatBrowserUse(model='bu-latest')
-	extraction_llm = ChatBrowserUse(model='bu-latest')
+	# Initialize LLMs (prefer Browser-Use cloud, fall back to OpenAI)
+	agent_llm = _get_default_llm()
+	extraction_llm = _get_default_llm()
 
 	typer.echo('Starting browser automation to complete the task...')
 	typer.echo(f'  Agent Model: {agent_model}')
