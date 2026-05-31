@@ -17,6 +17,7 @@ from workflow_use.schema.views import (
 	InputStep,
 	KeyPressStep,
 	NavigationStep,
+	PageExtractionStep,
 	ScrollStep,
 	SelectChangeStep,
 	WorkflowStep,
@@ -206,6 +207,88 @@ class SemanticWorkflowExecutor:
 			return str(text) if text is not None else ''
 		except Exception:
 			return ''
+
+	async def _check_selector(self, selector: str) -> bool:
+		"""CDP replacement for Playwright page.check(): ensure a radio/checkbox is selected.
+
+		The CDP-based Page has no .check(); clicking a radio/checkbox toggles it. We click
+		to select, but skip an already-checked element (clicking would toggle it off),
+		matching page.check semantics. Raises if no element matches (callers catch and
+		fall back), mirroring page.check's behavior.
+		"""
+		elements = await self._get_elements_by_selector(selector)
+		if not elements:
+			raise Exception(f'No element to check for selector: {selector}')
+		element = elements[0]
+		try:
+			if await self._element_is_checked(element):
+				return True
+		except Exception:
+			pass
+		await element.click()
+		return True
+
+	async def _wait_for_selector_visible(self, selector: str, timeout_ms: int = 2000) -> None:
+		"""CDP replacement for Playwright page.wait_for_selector(state='visible').
+
+		Polls get_elements_by_css_selector until a matching element is visible; raises
+		TimeoutError on timeout (callers wrap this in try/except, matching the original
+		raise-on-timeout contract). XPath-prefixed selectors are unsupported here.
+		"""
+		if selector.startswith('xpath='):
+			raise ValueError(f'xpath selector not supported by _wait_for_selector_visible: {selector}')
+		page = await self.browser.get_current_page()
+		deadline = asyncio.get_event_loop().time() + (timeout_ms / 1000)
+		while asyncio.get_event_loop().time() < deadline:
+			try:
+				elements = await page.get_elements_by_css_selector(selector)
+				for el in elements:
+					if await self._element_is_visible(el):
+						return
+			except Exception:
+				pass
+			await asyncio.sleep(0.1)
+		raise TimeoutError(f'Element not visible within {timeout_ms}ms: {selector}')
+
+	async def _find_first_element_info(self, selectors: List[str]) -> Optional[Dict]:
+		"""Find the first visible element matching any selector, returning basic info.
+
+		Supports the Playwright-style ':has-text("...")' suffix by translating it to a JS
+		textContent filter (CDP's DOM.querySelectorAll does not implement :has-text).
+		Runs entirely in the page via Page.evaluate (the CDP Page has no Locator API).
+		Returns {'id', 'class', 'tag', 'text'} for the first match, or None.
+		"""
+		page = await self.browser.get_current_page()
+		js = """(selectors) => {
+			for (const raw of selectors) {
+				let sel = raw, needle = null;
+				const m = raw.match(/^(.*):has-text\\(["'](.*)["']\\)\\s*$/);
+				if (m) { sel = m[1]; needle = m[2].toLowerCase(); }
+				let els;
+				try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+				for (const el of els) {
+					if (needle && !((el.textContent || '').toLowerCase().includes(needle))) continue;
+					const r = el.getBoundingClientRect();
+					const s = window.getComputedStyle(el);
+					if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none') continue;
+					return {
+						id: el.id || '',
+						class: (typeof el.className === 'string' ? el.className : '') || '',
+						tag: el.tagName.toLowerCase(),
+						text: (el.textContent || '').trim(),
+					};
+				}
+			}
+			return null;
+		}"""
+		try:
+			raw = await page.evaluate(js, selectors)
+			if not raw:
+				return None
+			return json.loads(raw) if isinstance(raw, str) else raw
+		except Exception as e:
+			logger.debug(f'_find_first_element_info failed: {e}')
+			return None
 
 	async def _refresh_semantic_mapping(self) -> None:
 		"""Refresh the semantic mapping for the current page."""
@@ -563,7 +646,7 @@ class SemanticWorkflowExecutor:
 					continue
 
 				# Check if it's visible
-				await page.wait_for_selector(selector, timeout=2000, state='visible')
+				await self._wait_for_selector_visible(selector, timeout_ms=2000)
 
 				# Check if this selector resolves to multiple elements (strict mode violation)
 				if element_count > 1:
@@ -577,7 +660,7 @@ class SemanticWorkflowExecutor:
 							specific_elements = await self._get_elements_by_selector(specific_selector)
 							specific_count = len(specific_elements)
 							if specific_count == 1:
-								await page.wait_for_selector(specific_selector, timeout=1000, state='visible')
+								await self._wait_for_selector_visible(specific_selector, timeout_ms=1000)
 								logger.info(f'Found specific element using selector: {specific_selector}')
 								return specific_selector
 						except Exception:
@@ -722,7 +805,7 @@ class SemanticWorkflowExecutor:
 		# Wait for common form elements to be present (indicates page is ready)
 		try:
 			# Wait for any input, button, or form element to be present
-			await page.wait_for_selector('input, button, form, textarea, select', timeout=10000)
+			await self._wait_for_selector_visible('input, button, form, textarea, select', timeout_ms=10000)
 		except Exception:
 			logger.warning('No form elements found after navigation, continuing anyway')
 
@@ -1090,7 +1173,7 @@ class SemanticWorkflowExecutor:
 							return True
 						elif tag_name == 'input':
 							# Traditional input, use check() method
-							await page.check(selector)
+							await self._check_selector(selector)
 							logger.info(f'Successfully checked {element_info["element_type"]}: {selector}')
 							return True
 						else:
@@ -1122,7 +1205,7 @@ class SemanticWorkflowExecutor:
 										await element.click()
 										return True
 									else:
-										await page.check(input_selector)
+										await self._check_selector(input_selector)
 										logger.info(
 											f'Successfully checked {element_info["element_type"]} input inside container: {input_selector}'
 										)
@@ -1336,7 +1419,7 @@ class SemanticWorkflowExecutor:
 									specific_elements = await self._get_elements_by_selector(specific_selector)
 									count = len(specific_elements)
 									if count == 1:
-										await page.check(specific_selector)
+										await self._check_selector(specific_selector)
 										logger.info(f'Successfully checked using specific selector: {specific_selector}')
 										return True
 								except Exception as e:
@@ -1344,7 +1427,7 @@ class SemanticWorkflowExecutor:
 									continue
 					else:
 						# Use the provided selector with .check()
-						await page.check(selector)
+						await self._check_selector(selector)
 						logger.info(f'Successfully checked: {selector}')
 						return True
 
@@ -1369,7 +1452,7 @@ class SemanticWorkflowExecutor:
 								return True
 
 						# Fall back to first match - use page.check with selector since we can't .check() on element
-						await page.check(selector)
+						await self._check_selector(selector)
 						logger.warning(f'Selected first radio button (multiple found): {selector}')
 						return True
 				except Exception as e:
@@ -1567,7 +1650,7 @@ class SemanticWorkflowExecutor:
 						radio_elements = await self._get_elements_by_selector(radio_selector)
 						count = len(radio_elements)
 						if count == 1:
-							await page.check(radio_selector)
+							await self._check_selector(radio_selector)
 							logger.info(f'Successfully selected radio button: {radio_selector}')
 							return True
 						elif count > 1:
@@ -1584,7 +1667,7 @@ class SemanticWorkflowExecutor:
 										ctx_elements = await self._get_elements_by_selector(ctx_selector)
 										ctx_count = len(ctx_elements)
 										if ctx_count == 1:
-											await page.check(ctx_selector)
+											await self._check_selector(ctx_selector)
 											logger.info(f'Selected radio button with context: {ctx_selector}')
 											return True
 									except Exception as e:
@@ -1592,7 +1675,7 @@ class SemanticWorkflowExecutor:
 										continue
 
 							# Fall back to first match - use page.check with selector since we can't .check() on element
-							await page.check(radio_selector)
+							await self._check_selector(radio_selector)
 							logger.warning(f'Selected first radio button (multiple found): {radio_selector}')
 							return True
 					except Exception as e:
@@ -1615,11 +1698,12 @@ class SemanticWorkflowExecutor:
 					is_currently_checked = await self._element_is_checked(checkbox_elements[0])
 
 					if should_check and not is_currently_checked:
-						await page.check(selector)
+						await self._check_selector(selector)
 						logger.info(f'Checked checkbox: {target_text}')
 						return True
 					elif not should_check and is_currently_checked:
-						await page.uncheck(selector)
+						# CDP Page has no uncheck(); it's currently checked, so a click toggles it off.
+						await checkbox_elements[0].click()
 						logger.info(f'Unchecked checkbox: {target_text}')
 						return True
 					else:
@@ -1879,7 +1963,9 @@ class SemanticWorkflowExecutor:
 			return await self.execute_scroll_step(step)
 		elif step.type == 'button':
 			return await self.execute_button_step(step)
-		elif isinstance(step, ExtractStep):
+		elif isinstance(step, (ExtractStep, PageExtractionStep)):
+			# Both 'extract' (ExtractStep) and 'extract_page_content' (PageExtractionStep) route here;
+			# execute_extract_step reads the goal from whichever field the model carries.
 			return await self.execute_extract_step(step)
 		elif step.type == 'go_back':
 			return await self.execute_go_back_step(step)
@@ -2255,7 +2341,7 @@ class SemanticWorkflowExecutor:
 				page = await self.browser.get_current_page()
 				direct_selector = await self._try_direct_selector(target_text)
 				if direct_selector:
-					await page.wait_for_selector(direct_selector, timeout=2000, state='visible')
+					await self._wait_for_selector_visible(direct_selector, timeout_ms=2000)
 					logger.info(
 						f"Verification: Found next step element by direct selector '{target_text}' - navigation successful"
 					)
@@ -2583,9 +2669,14 @@ class SemanticWorkflowExecutor:
 			logger.warning(f'Navigation verification failed: {e}')
 			return False
 
-	async def execute_extract_step(self, step: ExtractStep) -> ActionResult:
-		"""Execute AI extraction step using LLM for intelligent content extraction."""
+	async def execute_extract_step(self, step: 'ExtractStep | PageExtractionStep') -> ActionResult:
+		"""Execute AI extraction step using LLM for intelligent content extraction.
+
+		Routed here for both ExtractStep (field ``extractionGoal``) and PageExtractionStep
+		(type extract_page_content, field ``goal``); resolve the goal from whichever exists.
+		"""
 		page = await self.browser.get_current_page()
+		goal = getattr(step, 'extractionGoal', None) or getattr(step, 'goal', None) or 'Extract information from the page'
 
 		try:
 			if not self.page_extraction_llm:
@@ -2593,21 +2684,21 @@ class SemanticWorkflowExecutor:
 				logger.warning('No page_extraction_llm provided - using basic content extraction')
 				page_text = await page.evaluate('() => document.body.innerText')
 				extracted_data = {
-					'extraction_goal': step.extractionGoal,
+					'extraction_goal': goal,
 					'page_url': await page.get_url(),
 					'page_title': await page.get_title(),
 					'page_text_preview': page_text[:1000] + '...' if len(page_text) > 1000 else page_text,
 					'note': 'Basic extraction - no LLM available for intelligent extraction',
 				}
 
-				msg = f'🤖 Basic extraction: {step.extractionGoal}'
+				msg = f'🤖 Basic extraction: {goal}'
 				logger.info(msg)
 				return ActionResult(extracted_content=msg, include_in_memory=True, extracted_data=extracted_data)
 
 			# AI-powered extraction using LLM
 			import markdownify
 
-			logger.info(f'🤖 Starting AI extraction: {step.extractionGoal}')
+			logger.info(f'🤖 Starting AI extraction: {goal}')
 
 			# Convert page HTML to clean markdown, removing unnecessary elements
 			strip_tags = ['a', 'img', 'script', 'style', 'nav', 'header', 'footer']
@@ -2653,7 +2744,7 @@ EXTRACTED INFORMATION:"""
 
 			# Format the prompt with page data
 			formatted_prompt = extraction_prompt.format(
-				goal=step.extractionGoal, url=await page.get_url(), title=await page.get_title(), content=markdown_content
+				goal=goal, url=await page.get_url(), title=await page.get_title(), content=markdown_content
 			)
 
 			# Call LLM for extraction
@@ -2664,7 +2755,7 @@ EXTRACTED INFORMATION:"""
 
 				# Create structured extracted data
 				extracted_data = {
-					'extraction_goal': step.extractionGoal,
+					'extraction_goal': goal,
 					'page_url': await page.get_url(),
 					'page_title': await page.get_title(),
 					'extracted_content': extracted_content,
@@ -2673,8 +2764,8 @@ EXTRACTED INFORMATION:"""
 					'extraction_method': 'AI-powered',
 				}
 
-				msg = f'🤖 AI Extraction Complete: {step.extractionGoal}\n\nExtracted Information:\n{extracted_content}'
-				logger.info(f'✅ AI extraction successful for goal: {step.extractionGoal}')
+				msg = f'🤖 AI Extraction Complete: {goal}\n\nExtracted Information:\n{extracted_content}'
+				logger.info(f'✅ AI extraction successful for goal: {goal}')
 
 				# Log a summary of what was extracted for visibility
 				content_preview = extracted_content  # [:200] + "..." if len(extracted_content) > 200 else extracted_content
@@ -2686,7 +2777,7 @@ EXTRACTED INFORMATION:"""
 				logger.error(f'LLM extraction failed: {llm_error}')
 				# Fallback to providing raw content if LLM fails
 				fallback_data = {
-					'extraction_goal': step.extractionGoal,
+					'extraction_goal': goal,
 					'page_url': await page.get_url(),
 					'page_title': await page.get_title(),
 					'raw_content': markdown_content[:2000] + '...' if len(markdown_content) > 2000 else markdown_content,
@@ -2694,22 +2785,22 @@ EXTRACTED INFORMATION:"""
 					'extraction_method': 'fallback',
 				}
 
-				msg = f'🤖 Extraction Goal: {step.extractionGoal}\n\nLLM extraction failed, providing raw content:\n{fallback_data["raw_content"]}'
-				logger.warning(f'⚠️ LLM extraction failed, using fallback for: {step.extractionGoal}')
+				msg = f'🤖 Extraction Goal: {goal}\n\nLLM extraction failed, providing raw content:\n{fallback_data["raw_content"]}'
+				logger.warning(f'⚠️ LLM extraction failed, using fallback for: {goal}')
 
 				return ActionResult(extracted_content=msg, include_in_memory=True, extracted_data=fallback_data)
 
 		except Exception as e:
 			logger.error(f'Failed to execute extraction step: {e}')
 			error_data = {
-				'extraction_goal': step.extractionGoal,
+				'extraction_goal': goal,
 				'page_url': await page.get_url(),
 				'error': str(e),
 				'extraction_method': 'failed',
 			}
 
 			return ActionResult(
-				extracted_content=f'❌ Extraction failed: {step.extractionGoal}\nError: {str(e)}',
+				extracted_content=f'❌ Extraction failed: {goal}\nError: {str(e)}',
 				include_in_memory=True,
 				extracted_data=error_data,
 			)
@@ -2769,84 +2860,64 @@ EXTRACTED INFORMATION:"""
 		page = await self.browser.get_current_page()
 
 		try:
-			# Step 1: Find the container
-			container_element = None
-
-			if container_selector:
-				# Use provided selector
-				container_elements = await page.query_selector_all(container_selector)
-				if container_elements:
-					container_element = container_elements[0]
-					logger.info(f'Found container using selector: {container_selector}')
-
-			elif container_text:
-				# Find container by text content using XPath
-				xpath_query = f"xpath=//*[contains(text(), '{container_text}')]/ancestor-or-self::tr | //*[contains(text(), '{container_text}')]/ancestor-or-self::section | //*[contains(text(), '{container_text}')]/ancestor-or-self::form"
-				container_element = await page.query_selector(xpath_query)
-				if container_element:
-					logger.info(f'Found container containing text: {container_text}')
-
-			if not container_element:
-				logger.warning(f'Could not find container for {target_text}')
+			# Resolve container + target and build the dynamic selector entirely in the page.
+			# CDP's Page exposes no element-scoped query / text_content, so doing the container
+			# traversal in one JS call replaces container_element.query_selector_all / get_attribute.
+			js = """(args) => {
+				const [targetText, containerSelector, containerText] = args;
+				const slug = (el) => {
+					const id = el.id || '';
+					const cls = (typeof el.className === 'string' ? el.className : '').trim();
+					const tag = el.tagName.toLowerCase();
+					if (id) return '#' + id;
+					if (cls) { const c = cls.split(/\\s+/)[0]; return c ? (tag + '.' + c) : tag; }
+					return tag;
+				};
+				let container = null;
+				if (containerSelector) {
+					container = document.querySelector(containerSelector);
+				} else if (containerText) {
+					const xp =
+						'//*[contains(text(), ' + JSON.stringify(containerText) + ')]/ancestor-or-self::tr[1] | ' +
+						'//*[contains(text(), ' + JSON.stringify(containerText) + ')]/ancestor-or-self::section[1] | ' +
+						'//*[contains(text(), ' + JSON.stringify(containerText) + ')]/ancestor-or-self::form[1]';
+					container = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+				}
+				if (!container) return null;
+				const targets = container.querySelectorAll("button, input, select, a, [role='button']");
+				for (const el of targets) {
+					const t = (el.textContent || '').trim();
+					if (!t || !t.toLowerCase().includes(targetText.toLowerCase())) continue;
+					const dyn = slug(el);
+					const finalSel = containerSelector ? (containerSelector + ' ' + dyn) : (slug(container) + ' ' + dyn);
+					return {
+						selectors: finalSel,
+						fallback_selector: dyn,
+						original_text: t,
+						class: (typeof el.className === 'string' ? el.className : '') || '',
+						id: el.id || '',
+					};
+				}
+				return null;
+			}"""
+			raw = await page.evaluate(js, [target_text, container_selector or '', container_text or ''])
+			data = json.loads(raw) if isinstance(raw, str) else raw
+			if not data:
+				logger.warning(f"Could not find '{target_text}' within the container")
 				return None
 
-			# Step 2: Find the target element within the container
-			target_elements = await container_element.query_selector_all("button, input, select, a, [role='button']")
-
-			for element in target_elements:
-				element_text = await element.text_content()
-				if element_text and target_text.lower() in element_text.lower().strip():
-					# Generate a dynamic selector for this element
-					element_id = await element.get_attribute('id')
-					element_class = await element.get_attribute('class')
-					element_tag_upper = await self._element_get_property(element, 'tagName')
-					element_tag = element_tag_upper.lower() if element_tag_upper else 'unknown'
-
-					# Build selector
-					if element_id:
-						dynamic_selector = f'#{element_id}'
-					elif element_class:
-						classes = element_class.split()[0] if element_class.split() else ''
-						dynamic_selector = f'{element_tag}.{classes}' if classes else element_tag
-					else:
-						dynamic_selector = element_tag
-
-					# Make it specific to the container
-					if container_selector:
-						final_selector = f'{container_selector} {dynamic_selector}'
-					else:
-						# Generate container selector on the fly
-						container_id = await container_element.get_attribute('id')
-						container_class = await container_element.get_attribute('class')
-						container_tag_upper = await self._element_get_property(container_element, 'tagName')
-						container_tag = container_tag_upper.lower() if container_tag_upper else 'unknown'
-
-						if container_id:
-							container_sel = f'#{container_id}'
-						elif container_class:
-							first_class = container_class.split()[0] if container_class.split() else ''
-							container_sel = f'{container_tag}.{first_class}' if first_class else container_tag
-						else:
-							container_sel = container_tag
-
-						final_selector = f'{container_sel} {dynamic_selector}'
-
-					logger.info(f"Found '{target_text}' in container: {final_selector}")
-
-					# Return element info in the same format as semantic mapping
-					return {
-						'selectors': final_selector,
-						'hierarchical_selector': final_selector,
-						'fallback_selector': dynamic_selector,
-						'text_xpath': f"//*[contains(text(), '{target_text}')]",
-						'element_type': 'button',
-						'original_text': element_text.strip(),
-						'class': element_class or '',
-						'id': element_id or '',
-					}
-
-			logger.warning(f"Could not find '{target_text}' within the container")
-			return None
+			final_selector = data['selectors']
+			logger.info(f"Found '{target_text}' in container: {final_selector}")
+			return {
+				'selectors': final_selector,
+				'hierarchical_selector': final_selector,
+				'fallback_selector': data['fallback_selector'],
+				'text_xpath': f"//*[contains(text(), '{target_text}')]",
+				'element_type': 'button',
+				'original_text': data['original_text'],
+				'class': data.get('class') or '',
+				'id': data.get('id') or '',
+			}
 
 		except Exception as e:
 			logger.error(f'Error in find_element_in_container: {e}')
@@ -2924,18 +2995,20 @@ EXTRACTED INFORMATION:"""
 			# Fallback: Try to find by aria-label or text content
 			date_patterns = self._generate_date_patterns(date_value)
 			for pattern in date_patterns:
-				# Look for elements with matching aria-label or text
-				calendar_element = await page.query_selector(
-					f'[role="gridcell"][aria-label*="{pattern}"], '
-					f'[data-date*="{pattern}"], '
-					f'.calendar-day:has-text("{pattern}"), '
-					f'.day:has-text("{pattern}")'
+				# Look for elements with matching aria-label or text (CDP-based finder)
+				calendar_info = await self._find_first_element_info(
+					[
+						f'[role="gridcell"][aria-label*="{pattern}"]',
+						f'[data-date*="{pattern}"]',
+						f'.calendar-day:has-text("{pattern}")',
+						f'.day:has-text("{pattern}")',
+					]
 				)
 
-				if calendar_element:
+				if calendar_info:
 					# Generate dynamic element info
-					element_id = await calendar_element.get_attribute('id')
-					element_class = await calendar_element.get_attribute('class')
+					element_id = calendar_info.get('id')
+					element_class = calendar_info.get('class')
 
 					selector = (
 						f'#{element_id}'
@@ -3005,8 +3078,8 @@ EXTRACTED INFORMATION:"""
 
 			for selector in option_selectors:
 				try:
-					option_element = await page.query_selector(selector)
-					if option_element:
+					option_info = await self._find_first_element_info([selector])
+					if option_info:
 						return {
 							'selectors': selector,
 							'hierarchical_selector': selector,
@@ -3098,11 +3171,19 @@ EXTRACTED INFORMATION:"""
 				logger.warning(f'Trigger element not found: {selector}')
 				return False
 
-			# Wait for expected content to appear
+			# Wait for expected content to appear (poll page text via CDP; no wait_for_selector)
 			try:
-				# Try multiple strategies to detect content loading
-				await page.wait_for_selector(f':has-text("{expected_content}")', timeout=timeout)
-				logger.info(f'Dynamic content loaded: {expected_content}')
+				deadline = asyncio.get_event_loop().time() + (timeout / 1000)
+				while asyncio.get_event_loop().time() < deadline:
+					present = await page.evaluate(
+						'(text) => (document.body ? document.body.innerText.includes(text) : false)', expected_content
+					)
+					if str(present).strip().lower() == 'true':
+						logger.info(f'Dynamic content loaded: {expected_content}')
+						return True
+					await asyncio.sleep(0.2)
+				# Timed out waiting for the text; treat as loaded (timeout-based), matching prior behavior
+				logger.info('Dynamic content loading completed (timeout-based)')
 				return True
 
 			except Exception:

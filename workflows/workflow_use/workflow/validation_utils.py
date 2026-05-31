@@ -5,6 +5,7 @@ This module provides common functionality for identifying form validation errors
 and other error messages displayed on web pages.
 """
 
+import json
 from typing import List, Optional, Tuple
 
 # Common CSS selectors for error messages across different frameworks and patterns
@@ -22,6 +23,50 @@ VALIDATION_ERROR_SELECTORS = [
 	'.help-block.error',
 ]
 
+# Single-pass DOM scan run in the page via CDP Page.evaluate. Doing the whole scan in
+# one JS call (instead of per-element CDP round trips) is both simpler and faster on the
+# CDP-based Page, which exposes .evaluate() but no Playwright Locator/ElementHandle API.
+# Returns the visible, user-facing error texts (filtering out browser-internal code).
+_SCAN_VALIDATION_ERRORS_JS = """(selectors) => {
+	const skip = [
+		'document.getElementById', 'function addPageBinding', 'serializeAsCallArgument',
+		'__next_f', 'globalThis', 'self.__next_f',
+	];
+	const out = [];
+	for (const sel of selectors) {
+		let els;
+		try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+		for (const el of els) {
+			const r = el.getBoundingClientRect();
+			const s = window.getComputedStyle(el);
+			const visible = r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+			if (!visible) continue;
+			const text = (el.textContent || '').trim();
+			if (!text) continue;
+			if (skip.some((p) => text.includes(p))) continue;
+			if (text.length > 200) continue;
+			out.push(text);
+		}
+	}
+	return out;
+}"""
+
+
+async def _scan_validation_errors(page) -> List[str]:
+	"""Return visible validation-error texts via a single CDP Page.evaluate.
+
+	CDP Page.evaluate returns a JSON-stringified value for arrays; decode it back to a list.
+	Best-effort: returns [] on any failure so error detection never blocks the workflow.
+	"""
+	try:
+		raw = await page.evaluate(_SCAN_VALIDATION_ERRORS_JS, VALIDATION_ERROR_SELECTORS)
+		if not raw:
+			return []
+		data = json.loads(raw) if isinstance(raw, str) else raw
+		return [t for t in data if isinstance(t, str)] if isinstance(data, list) else []
+	except Exception:
+		return []
+
 
 async def detect_validation_errors(page) -> Tuple[bool, Optional[str]]:
 	"""
@@ -31,7 +76,7 @@ async def detect_validation_errors(page) -> Tuple[bool, Optional[str]]:
 	that are commonly used across different web frameworks (Bootstrap, Tailwind, etc.).
 
 	Args:
-	    page: Playwright Page object
+	    page: browser-use CDP Page object
 
 	Returns:
 	    Tuple of (has_errors: bool, error_message: Optional[str])
@@ -43,48 +88,10 @@ async def detect_validation_errors(page) -> Tuple[bool, Optional[str]]:
 	    if has_errors:
 	        print(f"Validation error: {error_text}")
 	"""
-	try:
-		for selector in VALIDATION_ERROR_SELECTORS:
-			try:
-				elements = await page.query_selector_all(selector)
-				if elements:
-					# Check if any are visible
-					for elem in elements:
-						is_visible = await elem.is_visible()
-						if is_visible:
-							text = await elem.text_content()
-							if text and text.strip():
-								# Filter out browser internal scripts and technical content
-								clean_text = text.strip()
-
-								# Skip if it looks like browser internal code
-								if any(
-									pattern in clean_text
-									for pattern in [
-										'document.getElementById',
-										'function addPageBinding',
-										'serializeAsCallArgument',
-										'__next_f',
-										'globalThis',
-										'self.__next_f',
-									]
-								):
-									continue
-
-								# Skip very long messages (likely technical content, not user-facing errors)
-								if len(clean_text) > 200:
-									continue
-
-								return True, clean_text
-			except Exception:
-				# Ignore errors for individual selectors, try next one
-				continue
-
-		return False, None
-
-	except Exception as e:
-		# If we can't check for errors, assume no errors to avoid blocking
-		return False, None
+	errors = await _scan_validation_errors(page)
+	if errors:
+		return True, errors[0]
+	return False, None
 
 
 async def get_all_validation_errors(page) -> List[str]:
@@ -92,7 +99,7 @@ async def get_all_validation_errors(page) -> List[str]:
 	Get all validation error messages visible on the page.
 
 	Args:
-	    page: Playwright Page object
+	    page: browser-use CDP Page object
 
 	Returns:
 	    List of error message strings (may be empty if no errors found)
@@ -102,43 +109,9 @@ async def get_all_validation_errors(page) -> List[str]:
 	    for error in errors:
 	        print(f"Error: {error}")
 	"""
-	errors = []
-
-	try:
-		for selector in VALIDATION_ERROR_SELECTORS:
-			try:
-				elements = await page.query_selector_all(selector)
-				if elements:
-					for elem in elements:
-						is_visible = await elem.is_visible()
-						if is_visible:
-							text = await elem.text_content()
-							if text and text.strip():
-								clean_text = text.strip()
-
-								# Skip browser internal code
-								if any(
-									pattern in clean_text
-									for pattern in [
-										'document.getElementById',
-										'function addPageBinding',
-										'serializeAsCallArgument',
-										'__next_f',
-										'globalThis',
-										'self.__next_f',
-									]
-								):
-									continue
-
-								# Skip very long messages
-								if len(clean_text) > 200:
-									continue
-
-								if clean_text not in errors:  # Avoid duplicates
-									errors.append(clean_text)
-			except Exception:
-				continue
-	except Exception:
-		pass
-
-	return errors
+	# Deduplicate while preserving order
+	seen: List[str] = []
+	for text in await _scan_validation_errors(page):
+		if text not in seen:
+			seen.append(text)
+	return seen

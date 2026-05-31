@@ -92,7 +92,7 @@ class WorkflowController(Controller):
 					params,
 					timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
 				)
-				await locator.click(force=True)
+				await locator.click()
 
 				msg = f'🖱️  Clicked element with CSS selector: {truncate_selector(selector_used)} (original: {truncate_selector(original_selector)})'
 				logger.info(msg)
@@ -124,9 +124,9 @@ class WorkflowController(Controller):
 					timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
 				)
 
-				# Check if it's a SELECT element
-				is_select = await locator.evaluate('(el) => el.tagName === "SELECT"')
-				if is_select:
+				# Check if it's a SELECT element (CDP Element.evaluate binds `this`)
+				tag_name = await locator.evaluate('() => this.tagName')
+				if (tag_name or '').upper() == 'SELECT':
 					return ActionResult(
 						extracted_content='Ignored input into select element',
 						include_in_memory=True,
@@ -135,7 +135,7 @@ class WorkflowController(Controller):
 				# Add a small delay and click to ensure the element is focused
 				await locator.fill(params.value)
 				await asyncio.sleep(0.5)
-				await locator.click(force=True)
+				await locator.click()
 				await asyncio.sleep(0.5)
 
 				msg = f'⌨️  Input "{params.value}" into element with CSS selector: {truncate_selector(selector_used)} (original: {truncate_selector(original_selector)})'
@@ -164,7 +164,28 @@ class WorkflowController(Controller):
 					timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
 				)
 
-				await locator.select_option(label=params.selectedText)
+				# browser-use 0.9.5's Element.select_option matches only an option's `value`
+				# attribute (a normal <option>'s nodeValue is empty), so selecting by visible
+				# text — the original Playwright `label=` semantics — fails. Select via JS by
+				# matching visible text or value, and dispatch input/change so frameworks
+				# (React, etc.) observe the change.
+				selected = await locator.evaluate(
+					'(args) => {'
+					' const [wantText, wantValue] = args;'
+					' for (const opt of this.options) {'
+					'  if ((wantText && opt.text.trim() === wantText) || (wantValue && opt.value === wantValue)) {'
+					'   this.value = opt.value;'
+					'   this.dispatchEvent(new Event("input", { bubbles: true }));'
+					'   this.dispatchEvent(new Event("change", { bubbles: true }));'
+					'   return opt.value;'
+					'  }'
+					' }'
+					' return "";'
+					'}',
+					[params.selectedText, getattr(params, 'selectedValue', None)],
+				)
+				if not selected:
+					raise Exception(f'No <option> matching text/value "{params.selectedText}" in dropdown')
 
 				msg = f'Selected option "{params.selectedText}" in dropdown {truncate_selector(selector_used)} (original: {truncate_selector(original_selector)})'
 				logger.info(msg)
@@ -187,7 +208,9 @@ class WorkflowController(Controller):
 			try:
 				locator, selector_used = await get_best_element_handle(page, params.cssSelector, params, timeout_ms=5000)
 
-				await locator.press(params.key)
+				# CDP Element has no press(); focus it then dispatch the key via the page.
+				await locator.focus()
+				await page.press(params.key)
 
 				msg = f"🔑  Pressed key '{params.key}' on element with CSS selector: {truncate_selector(selector_used)} (original: {truncate_selector(original_selector)})"
 				logger.info(msg)

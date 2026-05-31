@@ -1,6 +1,14 @@
+from pathlib import Path
+
 import uvicorn
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
+# Load workflows/.env into the process environment before importing routers/service.
+# ChatOpenAI (and the OpenAI SDK) read OPENAI_API_KEY from os.environ; the backend
+# does not otherwise auto-load .env. Path is anchored to this file, not the cwd.
+load_dotenv(Path(__file__).resolve().parent.parent / '.env')
 
 from .routers import router
 

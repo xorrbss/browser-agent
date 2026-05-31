@@ -6,8 +6,8 @@ from typing import Dict, List, Optional, Tuple
 
 import aiofiles
 import yaml
-from browser_use.browser.browser import Browser
-from browser_use.llm import ChatBrowserUse
+from browser_use import Browser
+from browser_use.llm import ChatOpenAI
 
 from workflow_use.controller.service import WorkflowController
 from workflow_use.workflow.service import Workflow
@@ -41,8 +41,8 @@ class WorkflowService:
 		self.log_dir: Path = self.tmp_dir / 'logs'
 		self.log_dir.mkdir(exist_ok=True, parents=True)
 
-		# LLM / workflow executor
-		self.llm_instance = ChatBrowserUse(model='bu-latest')
+		# LLM / workflow executor (OpenAI; reads OPENAI_API_KEY from env)
+		self.llm_instance = ChatOpenAI(model='gpt-4.1')
 
 		self.browser_instance = Browser()
 		self.controller_instance = WorkflowController()
@@ -55,7 +55,7 @@ class WorkflowService:
 	async def _log_file_position(self) -> int:
 		log_file = self.log_dir / 'backend.log'
 		if not log_file.exists():
-			async with aiofiles.open(log_file, 'w') as f:
+			async with aiofiles.open(log_file, 'w', encoding='utf-8') as f:
 				await f.write('')
 			return 0
 		return log_file.stat().st_size
@@ -69,7 +69,7 @@ class WorkflowService:
 		if position >= current_size:
 			return [], position
 
-		async with aiofiles.open(log_file, 'r') as f:
+		async with aiofiles.open(log_file, 'r', encoding='utf-8', errors='replace') as f:
 			await f.seek(position)
 			all_logs = await f.readlines()
 			new_logs = [
@@ -83,7 +83,7 @@ class WorkflowService:
 		return new_logs, current_size
 
 	async def _write_log(self, log_file: Path, message: str) -> None:
-		async with aiofiles.open(log_file, 'a') as f:
+		async with aiofiles.open(log_file, 'a', encoding='utf-8') as f:
 			await f.write(message)
 
 	def list_workflows(self) -> List[str]:

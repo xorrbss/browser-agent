@@ -5,6 +5,7 @@ This module provides deterministic and AI-based verification checks
 to ensure each step completed successfully and achieved its intended goal.
 """
 
+import json
 import logging
 from dataclasses import dataclass
 from enum import Enum
@@ -322,7 +323,7 @@ class StepVerifier:
 		if check_fn == 'check_url_matches':
 			expected_url = check.expected_outcome
 			page = await browser_session.get_current_page()
-			current_url = page.url if page else None
+			current_url = (await page.get_url()) if page else None
 
 			if not current_url:
 				return False, 'Could not get current URL'
@@ -340,8 +341,8 @@ class StepVerifier:
 				return False, 'No page available'
 
 			try:
-				# Check if page is in a loading state
-				ready_state = await page.evaluate('document.readyState')
+				# Check if page is in a loading state (CDP requires arrow-function form)
+				ready_state = await page.evaluate('() => document.readyState')
 				if ready_state == 'complete':
 					return True, 'Page fully loaded'
 				else:
@@ -396,46 +397,39 @@ class StepVerifier:
 				return False, 'No page available'
 
 			try:
-				# Use Playwright to directly query input elements instead of relying on browser_session.get_state()
-				# This is more resilient and doesn't depend on browser-use's state management
+				# Find the input value entirely in the page via CDP Page.evaluate. The CDP-based
+				# Page has no query_selector / ElementHandle.input_value, and label:has-text is not
+				# a valid CSS selector, so the placeholder/aria-label/name + label[for] lookup runs
+				# as one JS call. Returns the matched input's value, or '' if none found.
+				find_value_js = """(targetText) => {
+					const tl = targetText.toLowerCase();
+					const sels = [
+						`input[placeholder*="${targetText}" i]`,
+						`input[aria-label*="${targetText}" i]`,
+						`input[name*="${targetText}" i]`,
+					];
+					for (const sel of sels) {
+						let el;
+						try { el = document.querySelector(sel); } catch (e) { continue; }
+						if (el) return el.value || '';
+					}
+					// Find by associated <label> text -> for=id, or wrapped input
+					for (const label of document.querySelectorAll('label')) {
+						if (!(label.textContent || '').toLowerCase().includes(tl)) continue;
+						const forId = label.getAttribute('for');
+						if (forId) {
+							const inp = document.getElementById(forId);
+							if (inp) return inp.value || '';
+						}
+						const inner = label.querySelector('input, textarea, select');
+						if (inner) return inner.value || '';
+					}
+					return '';
+				}"""
+				found_value = await page.evaluate(find_value_js, target_text)
 
-				# Try multiple strategies to find the input element
-				input_selectors = [
-					f'input[placeholder*="{target_text}" i]',  # By placeholder
-					f'input[aria-label*="{target_text}" i]',  # By aria-label
-					f'input[name*="{target_text}" i]',  # By name attribute
-				]
-
-				# Also try to find by associated label
-				label_selector = f'label:has-text("{target_text}")'
-
-				found_value = None
-
-				# Try each selector
-				for selector in input_selectors:
-					try:
-						element = await page.query_selector(selector)
-						if element:
-							found_value = await element.input_value()
-							if found_value and expected_value in str(found_value):
-								return True, f'Input value set to: {found_value}'
-					except Exception:
-						continue
-
-				# Try finding via label
-				try:
-					label_element = await page.query_selector(label_selector)
-					if label_element:
-						# Get the associated input
-						input_id = await label_element.get_attribute('for')
-						if input_id:
-							input_element = await page.query_selector(f'#{input_id}')
-							if input_element:
-								found_value = await input_element.input_value()
-								if found_value and expected_value in str(found_value):
-									return True, f'Input value set to: {found_value}'
-				except Exception:
-					pass
+				if found_value and expected_value in str(found_value):
+					return True, f'Input value set to: {found_value}'
 
 				# If we found a value but it doesn't match, report that
 				if found_value:
@@ -479,8 +473,8 @@ class StepVerifier:
 				return False, 'No page available'
 
 			try:
-				# Check selected option in select elements
-				selected_options = await page.evaluate(
+				# Check selected option in select elements (CDP evaluate returns a JSON string)
+				selected_raw = await page.evaluate(
 					"""() => {
 						const selects = document.querySelectorAll('select');
 						return Array.from(selects).map(select => {
@@ -489,6 +483,7 @@ class StepVerifier:
 						}).filter(Boolean);
 					}"""
 				)
+				selected_options = json.loads(selected_raw) if isinstance(selected_raw, str) and selected_raw else (selected_raw or [])
 
 				if expected_option in selected_options:
 					return True, f'Option "{expected_option}" is selected'
@@ -505,7 +500,7 @@ class StepVerifier:
 				return False, 'No page available'
 
 			try:
-				current_scroll = await page.evaluate('({x: window.scrollX, y: window.scrollY})')
+				current_scroll = await page.evaluate('() => ({x: window.scrollX, y: window.scrollY})')
 				pre_scroll = check.parameters.get('pre_state', {}).get('scroll_position', {})
 
 				if current_scroll != pre_scroll:
@@ -635,17 +630,18 @@ Respond with ONLY one of:
 		    Dictionary with page state information
 		"""
 		try:
+			# CDP Page: url/title via getters, evaluate() requires arrow-function form.
 			state = {
-				'url': page.url,
-				'title': await page.title(),
-				'visible_text': await page.evaluate('document.body?.innerText || ""'),
-				'visible_elements_count': await page.evaluate('document.querySelectorAll("*").length'),
-				'scroll_position': await page.evaluate('({x: window.scrollX, y: window.scrollY})'),
+				'url': await page.get_url(),
+				'title': await page.get_title(),
+				'visible_text': await page.evaluate('() => document.body?.innerText || ""'),
+				'visible_elements_count': await page.evaluate('() => document.querySelectorAll("*").length'),
+				'scroll_position': await page.evaluate('() => ({x: window.scrollX, y: window.scrollY})'),
 			}
 
 			# Calculate simple DOM hash
 			try:
-				dom_structure = await page.evaluate('document.documentElement?.outerHTML?.substring(0, 1000) || ""')
+				dom_structure = await page.evaluate('() => document.documentElement?.outerHTML?.substring(0, 1000) || ""')
 				state['dom_hash'] = hash(dom_structure)
 			except Exception:
 				state['dom_hash'] = 0

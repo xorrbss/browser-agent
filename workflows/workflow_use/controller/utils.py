@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 
@@ -9,25 +10,77 @@ def truncate_selector(selector: str, max_length: int = 35) -> str:
 	return selector if len(selector) <= max_length else f'{selector[:max_length]}...'
 
 
+async def _is_element_visible(element) -> bool:
+	"""True if the CDP element has a non-zero bounding box (rough visibility check)."""
+	try:
+		box = await element.get_bounding_box()
+		return box is not None and box.get('width', 0) > 0 and box.get('height', 0) > 0
+	except Exception:
+		return False
+
+
+async def _resolve_xpath_to_elements(page, xpath: str) -> list:
+	"""Resolve an XPath to CDP Element handles via DOM.performSearch.
+
+	The 0.9.5 CDP-based Page only exposes a CSS query (get_elements_by_css_selector),
+	so this mirrors that helper for XPath. Used only as a last-resort fallback.
+	"""
+	from browser_use.actor.element import Element
+
+	session_id = await page._ensure_session()
+	client = page._client
+
+	search = await client.send.DOM.performSearch({'query': xpath}, session_id=session_id)
+	search_id = search['searchId']
+	count = search.get('resultCount', 0)
+	elements: list = []
+	try:
+		if not count:
+			return elements
+		results = await client.send.DOM.getSearchResults(
+			{'searchId': search_id, 'fromIndex': 0, 'toIndex': count}, session_id=session_id
+		)
+		for node_id in results.get('nodeIds', []):
+			describe = await client.send.DOM.describeNode({'nodeId': node_id}, session_id=session_id)
+			backend_node_id = describe['node']['backendNodeId']
+			elements.append(Element(page._browser_session, backend_node_id, session_id))
+	finally:
+		await client.send.DOM.discardSearchResults({'searchId': search_id}, session_id=session_id)
+	return elements
+
+
 async def get_best_element_handle(page, selector, params=None, timeout_ms=100):
-	"""Find element using stability-ranked selector strategies."""
+	"""Find a visible element using stability-ranked CSS selectors, with XPath fallback.
+
+	Returns (browser_use.actor.element.Element, selector_used). The returned element
+	exposes click/fill/select_option/focus/evaluate used by the controller actions.
+	Replaces the legacy Playwright Locator path (page.locator + locator.wait_for),
+	which no longer exists on browser-use 0.9.5's CDP-based Page. Since CDP has no
+	Locator.wait_for, we poll the DOM ourselves until timeout_ms elapses.
+	"""
 	original_selector = selector
 
 	# Generate stability-ranked fallback selectors
 	fallbacks = generate_stable_selectors(selector, params)
-
-	# Try all selectors with exponential backoff for timeouts
 	selectors_to_try = [original_selector] + fallbacks
 
-	for try_selector in selectors_to_try:
-		try:
-			logger.info(f'Trying selector: {truncate_selector(try_selector)}')
-			locator = page.locator(try_selector)
-			await locator.wait_for(state='visible', timeout=timeout_ms)
-			logger.info(f'Found element with selector: {truncate_selector(try_selector)}')
-			return locator, try_selector
-		except Exception as e:
-			logger.error(f'Selector failed: {truncate_selector(try_selector)} with error: {e}')
+	deadline = asyncio.get_event_loop().time() + (timeout_ms / 1000)
+	last_error: Exception | None = None
+	while True:
+		for try_selector in selectors_to_try:
+			try:
+				elements = await page.get_elements_by_css_selector(try_selector)
+				for element in elements:
+					if await _is_element_visible(element):
+						logger.info(f'Found element with selector: {truncate_selector(try_selector)}')
+						return element, try_selector
+			except Exception as e:
+				last_error = e
+				logger.debug(f'Selector failed: {truncate_selector(try_selector)} with error: {e}')
+
+		if asyncio.get_event_loop().time() >= deadline:
+			break
+		await asyncio.sleep(0.1)
 
 	# Try XPath as last resort
 	if params and getattr(params, 'xpath', None):
@@ -35,17 +88,36 @@ async def get_best_element_handle(page, selector, params=None, timeout_ms=100):
 		try:
 			# Generate stable XPath alternatives
 			xpath_alternatives = [xpath] + generate_stable_xpaths(xpath, params)
-
 			for try_xpath in xpath_alternatives:
-				xpath_selector = f'xpath={try_xpath}'
-				logger.info(f'Trying XPath: {truncate_selector(xpath_selector)}')
-				locator = page.locator(xpath_selector)
-				await locator.wait_for(state='visible', timeout=timeout_ms)
-				return locator, xpath_selector
+				try:
+					elements = await _resolve_xpath_to_elements(page, try_xpath)
+					for element in elements:
+						if await _is_element_visible(element):
+							logger.info(f'Found element with XPath: {truncate_selector(try_xpath)}')
+							return element, f'xpath={try_xpath}'
+				except Exception as e:
+					logger.debug(f'XPath failed: {truncate_selector(try_xpath)} with error: {e}')
 		except Exception as e:
 			logger.error(f'All XPaths failed with error: {e}')
 
-	raise Exception(f'Failed to find element. Original: {original_selector}')
+	raise Exception(f'Failed to find element. Original: {original_selector}. Last error: {last_error}')
+
+
+async def wait_for_page_load(page, timeout_ms: int = 10000) -> None:
+	"""Wait until document.readyState == 'complete'.
+
+	CDP replacement for Playwright's wait_for_load_state('networkidle'). Best-effort:
+	returns on timeout instead of raising, matching the caller's non-fatal expectation.
+	"""
+	deadline = asyncio.get_event_loop().time() + (timeout_ms / 1000)
+	while asyncio.get_event_loop().time() < deadline:
+		try:
+			state = await page.evaluate('() => document.readyState')
+		except Exception:
+			state = ''
+		if state == 'complete':
+			return
+		await asyncio.sleep(0.1)
 
 
 def generate_stable_selectors(selector, params=None):

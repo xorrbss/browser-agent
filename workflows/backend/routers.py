@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from functools import lru_cache
 
 from fastapi import APIRouter, HTTPException
 
@@ -19,6 +20,9 @@ from .views import (
 router = APIRouter(prefix='/api/workflows')
 
 
+# Singleton: in-memory task tracking (active_tasks, workflow_tasks, cancel_events)
+# must be shared across requests, so the same instance is reused.
+@lru_cache(maxsize=1)
 def get_service() -> WorkflowService:
 	return WorkflowService()
 

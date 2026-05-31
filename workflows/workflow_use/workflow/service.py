@@ -16,7 +16,7 @@ from browser_use.tools.views import NoParamsAction
 from pydantic import BaseModel, Field, create_model
 
 from workflow_use.controller.service import WorkflowController
-from workflow_use.controller.utils import get_best_element_handle
+from workflow_use.controller.utils import get_best_element_handle, wait_for_page_load
 from workflow_use.schema.views import (
 	AgenticWorkflowStep,
 	DeterministicWorkflowStep,
@@ -144,16 +144,16 @@ class Workflow:
 
 		# Filter out workflow metadata fields that shouldn't be passed to browser-use ActionModel
 		# Note: 'type' is NOT filtered here because some actions (like navigation) need it in their params
+		# Note: cssSelector / xpath / elementTag are intentionally KEPT — the deterministic controller
+		# actions (ClickElementDeterministicAction etc.) require cssSelector and get_best_element_handle
+		# reads params.xpath / params.elementTag for its fallback strategies.
 		workflow_metadata_fields = {
 			'description',
 			'output',
 			'agent_reasoning',
 			'page_context_url',
 			'page_context_title',
-			'cssSelector',
-			'xpath',
-			'elementTag',
-			'elementHash',  # These are workflow-specific selector fields
+			'elementHash',  # Not used by any deterministic action
 			'selectorStrategies',  # Multi-strategy selectors
 			'target_text',
 			'container_hint',
@@ -250,8 +250,8 @@ class Workflow:
 		if action_name in actions_requiring_wait:
 			try:
 				page = await self.browser.get_current_page()
-				# Wait for network to be idle (no more than 2 connections for at least 500ms)
-				await page.wait_for_load_state('networkidle', timeout=10000)
+				# Wait for the page to finish loading (CDP has no networkidle; poll readyState)
+				await wait_for_page_load(page, timeout_ms=10000)
 				logger.info(f'Page stabilized after {action_name} action')
 			except Exception as e:
 				# Don't fail if wait times out, just log and continue
